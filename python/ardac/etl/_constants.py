@@ -32,3 +32,12 @@ FOLLOW_UP_OBS_FILE_NAME = 'follow-up_obs_' + DCC_RELEASE_STRING + __node_file_ex
 FOLLOW_UP_QC_OBS_FILE_NAME = 'follow-up_qc_obs_' + DCC_RELEASE_STRING + __node_file_extension__
 FOLLOW_UP_RCT_FILE_NAME = 'follow-up_rct_' + DCC_RELEASE_STRING + __node_file_extension__
 FOLLOW_UP_QC_RCT_FILE_NAME = 'follow-up_qc_rct_' + DCC_RELEASE_STRING + __node_file_extension__
+# Set up the aliquot output file names
+ALIQUOT_TEMPLATE_FILE_NAME = 'submission_aliquot_template' + __node_template_file_extension__
+ALIQUOT_OBS_FILE_NAME = 'aliquot_obs_' + DCC_RELEASE_STRING + __node_file_extension__
+ALIQUOT_QC_OBS_FILE_NAME = 'aliquot_qc_obs_' + DCC_RELEASE_STRING + __node_file_extension__
+ALIQUOT_RCT_FILE_NAME = 'aliquot_rct_' + DCC_RELEASE_STRING + __node_file_extension__
+ALIQUOT_QC_RCT_FILE_NAME = 'aliquot_qc_rct_' + DCC_RELEASE_STRING + __node_file_extension__
+
+
+
