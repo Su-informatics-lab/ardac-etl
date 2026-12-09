@@ -58,8 +58,9 @@ def _generate_specimen_type(
 
 
 def generate_aliquot_node(
-    biospecimen_catalog_path: Path, case_path: Path, cohort: str
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    biospecimen_catalog_path: Path, case_path: Path, follow_up_path: Path,
+    collection_protocol: str, cohort: str
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Generate an aliquot node file and quality control files given
     a biobank biospecimen catalog and an ARDaC case node file.
@@ -74,32 +75,45 @@ def generate_aliquot_node(
         biobank
     case_path : Path
         The path to the current cases in the given ARDaC study
+    follow_up_path : Path
+        The path to the current follow-ups in the given ARDaC
+        study
+    collection_protocol : str
+        The collection protocol under which the relevant biospecimens
+        were collected.  Only biospecimens collected under this
+        protocol will be considered.
     cohort : str
         The string indicating the cohort for the provided cases
 
     Returns
     -------
-    A tuple of four dataframes: the new aliquots matching existing
+    A tuple of five dataframes: the new aliquots matching existing
         cases; the existing cases with bad submitter IDs; new biospecimens,
         collected for existing cases, that have invalid specimen barcodes;
         new biospecimens for which a proper follow up ID could not be
-        generated to link a new Aliquot to.
-    
+        generated to link a new Aliquot to; new Aliquot records that
+        reference non-existant Follow-up nodes; new Aliquot records that
+        have mismatched study types
     """
     if cohort not in {"observational", "clinical"}:
         raise ValueError(f"Unsupported cohort: {cohort}")
 
     logger.info("Reading biospecimen catalog: %s", biospecimen_catalog_path.as_posix())
     catalog = pd.read_excel(biospecimen_catalog_path.as_posix(), dtype=str)
+    catalog = catalog[catalog["Collection Protocol"] == collection_protocol]
     logger.info("Done reading biospecimen catalog")
 
     if not SUBJECT_ID in catalog.columns:
         logger.info("Cannot find the subject ID column '%s' in the provided biospecimen catalog", SUBJECT_ID)
         raise KeyError(f"Required column {SUBJECT_ID} is missing from the biospecimen catalog")
 
-    logger.info("Reading %s case file: %s", cohort, case_path.as_posix())
-    cases = pd.read_csv(case_path.as_posix(), sep="\t", dtype=str)
+    logger.info("Reading %s case file: %s", cohort, case_path)
+    cases = pd.read_csv(case_path, sep="\t", dtype=str)
     logger.info("Done reading case file")
+
+    logger.info("Reading %s follow-up file: %s", cohort, follow_up_path)
+    follow_ups = pd.read_csv(follow_up_path, sep="\t", dtype=str)
+    logger.info("Done reading follow-up file")
 
     # Assemble the provided cases as a new dataframe by extracting the subject ID from the
     # case submitter ID, and renaming the submitter ID as case_submitter_id
@@ -115,12 +129,11 @@ def generate_aliquot_node(
         subject_map[SUBJECT_ID].isna(),
         "case_submitter_id"
     ]
-    qc_bad_case_submitter_ids = cases.loc[
+    qc_malformed_case_submitter_ids = cases.loc[
         cases["*submitter_id"].isin(bad_case_submitter_ids)
     ]
     # Drop the rows of the subject map where the External Subject is not None
     subject_map = subject_map[subject_map[SUBJECT_ID].notna()]
-
     merged = catalog.merge(subject_map, "inner", SUBJECT_ID)
     merged["*follow_ups.submitter_id"] = merged.apply(
         lambda row: _generate_follow_up_id(
@@ -130,8 +143,8 @@ def generate_aliquot_node(
     )
 
     # Get all barcodes in 'merged' that have invalid barcodes, and create a QC dataframe for them
-    qc_bad_barcodes = merged[~merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(lambda barcode: fields.decompose_specimen_barcode(barcode).valid)]
-    qc_bad_follow_up_submitter_ids = merged[merged["*follow_ups.submitter_id"].isna()]
+    qc_malformed_barcodes = merged.loc[~merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(lambda barcode: fields.decompose_specimen_barcode(barcode).valid)]
+    qc_malformed_follow_up_submitter_ids = merged.loc[merged["*follow_ups.submitter_id"].isna()]
 
     aliquots = pd.DataFrame(
         {
@@ -151,42 +164,102 @@ def generate_aliquot_node(
         }
     )
 
-    new_aliquots = aliquots.loc[aliquots["*follow_ups.submitter_id"].notna()]
+    # Get the Aliquot nodes with non-None Follow-up IDs
+    new_aliquots = aliquots.loc[aliquots["follow_ups.submitter_id"].notna()]
+    # Get the Follow-up IDs column from the Aliquots
+    aliquot_follow_up_ids = new_aliquots["follow_ups.submitter_id"]
+    # Get the Aliquot follow-up IDs that match existing Follow-up nodes
+    registered_aliquot_follow_up_ids = aliquot_follow_up_ids.isin(follow_ups["*submitter_id"])
+    # Get the Aliquot nodes with Follow-up IDs that do not match any known Follow-up
+    qc_aliquots_with_unknown_follow_up_ids = new_aliquots.loc[
+        ~registered_aliquot_follow_up_ids]
+    # Remove the Aliquot nodes that have no existing Follow-up node
+    new_aliquots = new_aliquots.loc[registered_aliquot_follow_up_ids]
+    # Join the Aliquot nodes with their Follow-up nodes, then join with the
+    # Case nodes
+    new_aliquots_with_follow_ups = new_aliquots["submitter_id", "follow_ups.submitter_id"].merge(
+        follow_ups["submitter_id", "cases.submitter_id"],
+        left_on = "follow_ups.submitter_id",
+        right_on = "submitter_id",
+        how = "inner"
+    ).drop(["follow_ups.submitter_id", "submitter_id_y"])
 
-    return new_aliquots, qc_bad_case_submitter_ids, qc_bad_barcodes, qc_bad_follow_up_submitter_ids
+    new_aliquots_with_study_types = new_aliquots_with_follow_ups.merge(
+        cases["submitter_id", "studies.submitter_id"],
+        left_on = "cases.submitter_id",
+        right_on = "submitter_id",
+        how = "inner"
+    ).drop(["cases.submitter_id", "submitter_id"])
+
+    # Check that the study code in submitter_id_x is consistent with the
+    # study type given by studies.submitter_id.  If the sixth character of
+    # submitter_id_x is fields.STUDY_IDENTIFIER_OBSERVATIONAL, then the
+    # studies.submitter_id should be fields.STUDY_TYPE_OBSERVATIONAL.  If
+    # the sixth character of submitter_id_x is fields.STUDY_IDENTIFIER_CLINICAL,
+    # then the studies.submitter_id should be fields.STUDY_TYPE_CLINICAL.
+    barcodes_with_mismatched_study_types = new_aliquots_with_study_types.loc[
+        (new_aliquots_with_study_types["submitter_id_x"].str[5] == fields.STUDY_IDENTIFIER_OBSERVATIONAL) &
+        (new_aliquots_with_study_types["studies.submitter_id"] != fields.STUDY_TYPE_OBSERVATIONAL) |
+        (new_aliquots_with_study_types["submitter_id_x"].str[5] == fields.STUDY_IDENTIFIER_CLINICAL) &
+        (new_aliquots_with_study_types["studies.submitter_id"] != fields.STUDY_TYPE_CLINICAL),
+        "submitter_id_x"
+    ]
+
+    mismatched_aliquot_barcodes = new_aliquots["submitter_id"].isin(barcodes_with_mismatched_study_types)
+
+    qc_aliquots_with_mismatched_study_types = new_aliquots.loc[
+        mismatched_aliquot_barcodes
+    ]
+
+    new_aliquots = new_aliquots.loc[
+        ~mismatched_aliquot_barcodes
+    ]
+
+    return new_aliquots, qc_malformed_case_submitter_ids, qc_malformed_barcodes, qc_malformed_follow_up_submitter_ids, qc_aliquots_with_unknown_follow_up_ids, qc_aliquots_with_mismatched_study_types
 
 
 def main(command_arguments: argparse.Namespace) -> int:
-    catalog_path = Path(command_arguments.biospecimenCatalogFile)
-    case_path = Path(command_arguments.caseFile)
-    node_output_path = Path(command_arguments.nodeOutputPath)
+    catalog_path = Path(command_arguments.biospecimen_catalog_file)
+    case_path = Path(command_arguments.case_file)
+    follow_up_path = Path(command_arguments.follow_up_file)
+    node_output_path = Path(command_arguments.node_output_path)
 
     if not catalog_path.is_file():
         raise FileNotFoundError(f"Cannot find biospecimen catalog: {catalog_path}")
     if not case_path.is_file():
         raise FileNotFoundError(f"Cannot find case TSV file: {case_path}")
+    if not follow_up_path.is_file():
+        raise FileNotFoundError(f"Cannot find follow-up TSV file: {follow_up_path}")
     if not node_output_path.is_dir():
         raise FileNotFoundError(f"Cannot find node output directory: {node_output_path}")
 
-    new_aliquots, qc_bad_case_submitter_ids, qc_bad_barcodes, qc_bad_follow_up_submitter_ids = generate_aliquot_node(
-        catalog_path, case_path, command_arguments.subjects_type)
+    new_aliquots, qc_malformed_case_submitter_ids, qc_malformed_barcodes, qc_malformed_follow_up_submitter_ids, qc_aliquots_with_unknown_follow_up_ids, qc_aliquots_with_mismatched_study_types = generate_aliquot_node(
+        catalog_path, case_path, follow_up_path, command_arguments.collection_protocol, command_arguments.subjects_type)
     aliquot_output_path = utilities.build_output_file_path(
-        node_output_path, 'aliquot_obs', False, command_arguments.subjects_type)
-    qc_bad_case_submitter_ids_path = utilities.build_output_file_path(
-        node_output_path, 'bad_case_submitter_ids', True, command_arguments.subjects_type)
-    qc_bad_barcodes_path = utilities.build_output_file_path(
-        node_output_path, 'bad_biospecimen_catalog_barcodes', True, command_arguments.subjects_type)
-    qc_bad_follow_up_submitter_ids_path = utilities.build_output_file_path(
-        node_output_path, 'bad_follow_up_barcodes', True, command_arguments.subjects_type)
+        node_output_path, f'aliquot_{command_arguments.subjects_type}', False, command_arguments.subjects_type)
+    qc_malformed_case_submitter_ids_path = utilities.build_output_file_path(
+        node_output_path, 'malformed_case_submitter_ids', True, command_arguments.subjects_type)
+    qc_malformed_barcodes_path = utilities.build_output_file_path(
+        node_output_path, 'malformed_biospecimen_catalog_barcodes', True, command_arguments.subjects_type)
+    qc_malformed_follow_up_submitter_ids_path = utilities.build_output_file_path(
+        node_output_path, 'malformed_follow_up_barcodes', True, command_arguments.subjects_type)
+    qc_aliquots_with_unknown_follow_up_ids_path = utilities.build_output_file_path(
+        node_output_path, 'aliquots_with_unknown_follow_up_ids', True, command_arguments.subjects_type)
+    qc_aliquots_with_mismatched_study_types_path = utilities.build_output_file_path(
+        node_output_path, 'aliquots_with_mismatched_study_types', True, command_arguments.subjects_type)
 
     new_aliquots.to_csv(aliquot_output_path, sep="\t", index=False)
     logger.info("Aliquot nodes saved to: %s", aliquot_output_path)
-    qc_bad_case_submitter_ids.to_csv(qc_bad_case_submitter_ids_path, sep="\t", index=False)
-    logger.info("Case nodes with malformed submitter ids saved to: %s", qc_bad_case_submitter_ids_path)
-    qc_bad_barcodes.to_csv(qc_bad_barcodes_path, sep="\t", index=False)
-    logger.info("Joined cases and catalog biospecimens with malformed specimen barcodes: %s", qc_bad_barcodes_path)
-    qc_bad_follow_up_submitter_ids.to_csv(qc_bad_follow_up_submitter_ids_path, sep="\t", index=False)
-    logger.info("Joined cases and catalog biospecimens with failed follow-up submitter IDs: %s", qc_bad_follow_up_submitter_ids_path)
+    qc_malformed_case_submitter_ids.to_csv(qc_malformed_case_submitter_ids_path, sep="\t", index=False)
+    logger.info("Case nodes with malformed submitter ids saved to: %s", qc_malformed_case_submitter_ids_path)
+    qc_malformed_barcodes.to_csv(qc_malformed_barcodes_path, sep="\t", index=False)
+    logger.info("Joined cases and catalog biospecimens with malformed specimen barcodes: %s", qc_malformed_barcodes_path)
+    qc_malformed_follow_up_submitter_ids.to_csv(qc_malformed_follow_up_submitter_ids_path, sep="\t", index=False)
+    logger.info("Joined cases and catalog biospecimens with failed follow-up submitter IDs: %s", qc_malformed_follow_up_submitter_ids_path)
+    qc_aliquots_with_unknown_follow_up_ids.to_csv(qc_aliquots_with_unknown_follow_up_ids_path, sep="\t", index=False)
+    logger.info("Aliquots with unknown follow-up IDs: %s", qc_aliquots_with_unknown_follow_up_ids_path)
+    qc_aliquots_with_mismatched_study_types.to_csv(qc_aliquots_with_mismatched_study_types_path, sep="\t", index=False)
+    logger.info("Aliquots with mismatched study identifiers: %s", qc_aliquots_with_mismatched_study_types_path)
 
     return 0
 
@@ -206,29 +279,42 @@ if __name__ == "__main__":
     parser.add_argument("--mapping_version", action="version", version=_constants.MAPPING_VERSION_STRING)
     parser.add_argument(
         "--log_level",
-        dest="logLevel",
+        dest="log_level",
         default="INFO",
         choices=list(valid_log_level_names.keys()),
     )
     parser.add_argument(
         "--biospecimen_catalog_file",
-        dest="biospecimenCatalogFile",
+        dest="biospecimen_catalog_file",
         required=True,
         help="Path to the biospecimen catalog Excel file",
     )
     parser.add_argument(
+        "--collection_protocol",
+        dest="collection_protocol",
+        required=True,
+        help="The collection protocol indicating the project the biospecimens were collected under"
+    )
+    parser.add_argument(
         "--case_file",
-        dest="caseFile",
+        dest="case_file",
         required=True,
         help="Path to the ARDaC case node TSV file",
     )
     parser.add_argument(
+        "--follow_up_file",
+        dest="follow_up_file",
+        required=True,
+        help="Path to the ARDaC follow-up TSV file"
+    )
+    parser.add_argument(
         "--subjects_type",
+        dest="subjects_type",
         required=True,
         choices=["observational", "clinical"],
         help="Value indicating if the input subject data is from clinical trial subjects or observational study subjects",
     )
-    parser.add_argument("--node_output_path", dest="nodeOutputPath", required=True)
+    parser.add_argument("--node_output_path", dest="node_output_path", required=True)
     parsed_args = parser.parse_args()
 
     console_handler = logging.StreamHandler(sys.stdout)
