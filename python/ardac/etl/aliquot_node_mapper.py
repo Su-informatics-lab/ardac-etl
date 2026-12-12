@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pandas as pd
 
-import python.ardac.etl.fields as fields
-import python.ardac.etl.utilities as utilities
+import fields
+import utilities
 import _constants
 
 SUBJECT_ID = "External Subject ID"
@@ -36,10 +36,13 @@ def _generate_follow_up_id(
     
     if cohort == fields.STUDY_TYPE_OBSERVATIONAL and case_study_type == fields.STUDY_TYPE_OBSERVATIONAL and barcode_decomposition.study_identifier == fields.STUDY_IDENTIFIER_OBSERVATIONAL:
         # Strip off the 'W' and return the string containing the total number of study days
-        return f"{subject_id}_{fields.STUDY_TYPE_OBSERVATIONAL}_{int(barcode_decomposition.study_day_or_week[1:]) * 7}"
+        num_days = int(barcode_decomposition.study_day_or_week[1:]) * 7
+        days_str = str(num_days)
+        return f"{subject_id}_{fields.STUDY_TYPE_OBSERVATIONAL}_{days_str}"
     elif cohort == fields.STUDY_TYPE_CLINICAL and case_study_type == fields.STUDY_TYPE_CLINICAL and barcode_decomposition.study_identifier == fields.STUDY_IDENTIFIER_CLINICAL:
         # Convert the number of study days
-        return f"{subject_id}_{fields.STUDY_TYPE_CLINICAL}_{int(barcode_decomposition.study_day_or_week)}"
+        days_str = str(int(barcode_decomposition.study_day_or_week))
+        return f"{subject_id}_{fields.STUDY_TYPE_CLINICAL}_{days_str}"
 
     return None
 
@@ -95,17 +98,18 @@ def generate_aliquot_node(
         reference non-existant Follow-up nodes; new Aliquot records that
         have mismatched study types
     """
-    if cohort not in {"observational", "clinical"}:
-        raise ValueError(f"Unsupported cohort: {cohort}")
-
     logger.info("Reading biospecimen catalog: %s", biospecimen_catalog_path.as_posix())
     catalog = pd.read_excel(biospecimen_catalog_path.as_posix(), dtype=str)
     catalog = catalog[catalog["Collection Protocol"] == collection_protocol]
     logger.info("Done reading biospecimen catalog")
+    logger.info("Extracted biospecimens for collection protocol %s", collection_protocol)
 
     if not SUBJECT_ID in catalog.columns:
         logger.info("Cannot find the subject ID column '%s' in the provided biospecimen catalog", SUBJECT_ID)
         raise KeyError(f"Required column {SUBJECT_ID} is missing from the biospecimen catalog")
+
+    if catalog.empty:
+        logger.info("No biospecimens were found in the ")
 
     logger.info("Reading %s case file: %s", cohort, case_path)
     cases = pd.read_csv(case_path, sep="\t", dtype=str)
@@ -119,10 +123,12 @@ def generate_aliquot_node(
     # case submitter ID, and renaming the submitter ID as case_submitter_id
     subject_map = pd.DataFrame(
         {
-            SUBJECT_ID: fields.extract_subject_id_column_from_case_submitter_ids(cases["*submitter_id"]),
-            "case_submitter_id": cases["*submitter_id"],
+            SUBJECT_ID: fields.extract_subject_id_column_from_case_submitter_ids(cases["submitter_id"]),
+            "case_submitter_id": cases["submitter_id"],
         }
     )
+
+    #print(subject_map)
 
     # Get the case submitter IDs where the External Subject ID is None
     bad_case_submitter_ids = subject_map.loc[
@@ -130,82 +136,108 @@ def generate_aliquot_node(
         "case_submitter_id"
     ]
     qc_malformed_case_submitter_ids = cases.loc[
-        cases["*submitter_id"].isin(bad_case_submitter_ids)
+        cases["submitter_id"].isin(bad_case_submitter_ids)
     ]
+
+    if not qc_malformed_case_submitter_ids.empty:
+        logger.warning(
+            "There were %d ARDaC Case nodes with malformed submitter IDs",
+            qc_malformed_case_submitter_ids.size
+        )
+
     # Drop the rows of the subject map where the External Subject is not None
     subject_map = subject_map[subject_map[SUBJECT_ID].notna()]
+    print('subject_map after removing NA subject IDs')
+    print(subject_map)
     merged = catalog.merge(subject_map, "inner", SUBJECT_ID)
-    merged["*follow_ups.submitter_id"] = merged.apply(
+    print('Creating merged')
+    print(merged.to_string())
+
+    if merged.empty:
+        logger.warning("No active ARDaC case subject IDs matched biospecimens in the catalog file")
+        merged = pd.DataFrame()
+
+    merged["follow_ups.submitter_id"] = merged.apply(
         lambda row: _generate_follow_up_id(
-            row[fields.BIOSPECIMEN_CATALOG_BARCODE], row[SUBJECT_ID], row.get("case_submitter_id"), cohort
+            row[fields.BIOSPECIMEN_CATALOG_BARCODE], row[SUBJECT_ID], row["case_submitter_id"], cohort
         ),
         axis=1,
     )
+    print(f'Number of non-NA follow_ups.submitter_id in merged: {merged["follow_ups.submitter_id"].notna().sum()}')
 
     # Get all barcodes in 'merged' that have invalid barcodes, and create a QC dataframe for them
     qc_malformed_barcodes = merged.loc[~merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(lambda barcode: fields.decompose_specimen_barcode(barcode).valid)]
-    qc_malformed_follow_up_submitter_ids = merged.loc[merged["*follow_ups.submitter_id"].isna()]
+    qc_malformed_follow_up_submitter_ids = merged.loc[merged["follow_ups.submitter_id"].isna()]
 
     aliquots = pd.DataFrame(
         {
             "*type": "aliquot",
             "project_id": "ARDaC-AlcHepNet",
             "*submitter_id": merged[fields.BIOSPECIMEN_CATALOG_BARCODE],
-            "*follow_ups.submitter_id": merged["*follow_ups.submitter_id"],
+            "*follow_ups.submitter_id": merged["follow_ups.submitter_id"],
             "labs.submitter_id": UNASSIGNED_LAB_ID,
             "aliquot_amount": pd.NA,
             "aliquot_collection_unit": pd.NA,
             "container_type": pd.NA,
             "specimen_type": merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(
-                lambda row: _generate_specimen_type(
-                    row[fields.BIOSPECIMEN_CATALOG_BARCODE]),
-                axis=1
-            ),
+                lambda barcode: _generate_specimen_type(barcode)
+            )
         }
     )
 
+    print('aliquots')
+    print(aliquots)
+
     # Get the Aliquot nodes with non-None Follow-up IDs
-    new_aliquots = aliquots.loc[aliquots["follow_ups.submitter_id"].notna()]
+    new_aliquots = aliquots.loc[aliquots["*follow_ups.submitter_id"].notna()]
+    #print('new_aliquots')
+    #print(new_aliquots)
+    if new_aliquots.empty:
+        raise Exception('new_aliquots is empty')
     # Get the Follow-up IDs column from the Aliquots
-    aliquot_follow_up_ids = new_aliquots["follow_ups.submitter_id"]
+    aliquot_follow_up_ids = new_aliquots["*follow_ups.submitter_id"]
     # Get the Aliquot follow-up IDs that match existing Follow-up nodes
-    registered_aliquot_follow_up_ids = aliquot_follow_up_ids.isin(follow_ups["*submitter_id"])
-    # Get the Aliquot nodes with Follow-up IDs that do not match any known Follow-up
+    registered_aliquot_follow_up_ids = aliquot_follow_up_ids.isin(follow_ups["submitter_id"])
+    print(f'registered_aliquot_follow_up_ids size: {registered_aliquot_follow_up_ids.size}')
+    # Get the Aliquot nodes with Follow-up IDs that do not match any known Follow-up in ARDaC
     qc_aliquots_with_unknown_follow_up_ids = new_aliquots.loc[
         ~registered_aliquot_follow_up_ids]
     # Remove the Aliquot nodes that have no existing Follow-up node
     new_aliquots = new_aliquots.loc[registered_aliquot_follow_up_ids]
     # Join the Aliquot nodes with their Follow-up nodes, then join with the
     # Case nodes
-    new_aliquots_with_follow_ups = new_aliquots["submitter_id", "follow_ups.submitter_id"].merge(
-        follow_ups["submitter_id", "cases.submitter_id"],
-        left_on = "follow_ups.submitter_id",
+    print('new_aliquots')
+    print(new_aliquots.to_string())
+    new_aliquots_with_follow_ups = new_aliquots[["*submitter_id", "*follow_ups.submitter_id"]].merge(
+        follow_ups[["submitter_id", "cases.submitter_id"]],
+        left_on = "*follow_ups.submitter_id",
         right_on = "submitter_id",
         how = "inner"
-    ).drop(["follow_ups.submitter_id", "submitter_id_y"])
+    ).drop(columns=["*follow_ups.submitter_id", "submitter_id"])
 
     new_aliquots_with_study_types = new_aliquots_with_follow_ups.merge(
-        cases["submitter_id", "studies.submitter_id"],
+        cases[["submitter_id", "studies.submitter_id"]],
         left_on = "cases.submitter_id",
         right_on = "submitter_id",
         how = "inner"
-    ).drop(["cases.submitter_id", "submitter_id"])
-
-    # Check that the study code in submitter_id_x is consistent with the
+    ).drop(columns=["cases.submitter_id", "submitter_id"])
+    print('new_aliquots_with_study_types')
+    print(new_aliquots_with_study_types.to_string())
+    # Check that the study code in *submitter_id is consistent with the
     # study type given by studies.submitter_id.  If the sixth character of
-    # submitter_id_x is fields.STUDY_IDENTIFIER_OBSERVATIONAL, then the
+    # *submitter_id is fields.STUDY_IDENTIFIER_OBSERVATIONAL, then the
     # studies.submitter_id should be fields.STUDY_TYPE_OBSERVATIONAL.  If
-    # the sixth character of submitter_id_x is fields.STUDY_IDENTIFIER_CLINICAL,
+    # the sixth character of *submitter_id is fields.STUDY_IDENTIFIER_CLINICAL,
     # then the studies.submitter_id should be fields.STUDY_TYPE_CLINICAL.
     barcodes_with_mismatched_study_types = new_aliquots_with_study_types.loc[
-        (new_aliquots_with_study_types["submitter_id_x"].str[5] == fields.STUDY_IDENTIFIER_OBSERVATIONAL) &
+        (new_aliquots_with_study_types["*submitter_id"].str[5] == fields.STUDY_IDENTIFIER_OBSERVATIONAL) &
         (new_aliquots_with_study_types["studies.submitter_id"] != fields.STUDY_TYPE_OBSERVATIONAL) |
-        (new_aliquots_with_study_types["submitter_id_x"].str[5] == fields.STUDY_IDENTIFIER_CLINICAL) &
+        (new_aliquots_with_study_types["*submitter_id"].str[5] == fields.STUDY_IDENTIFIER_CLINICAL) &
         (new_aliquots_with_study_types["studies.submitter_id"] != fields.STUDY_TYPE_CLINICAL),
-        "submitter_id_x"
+        "*submitter_id"
     ]
 
-    mismatched_aliquot_barcodes = new_aliquots["submitter_id"].isin(barcodes_with_mismatched_study_types)
+    mismatched_aliquot_barcodes = new_aliquots["*submitter_id"].isin(barcodes_with_mismatched_study_types)
 
     qc_aliquots_with_mismatched_study_types = new_aliquots.loc[
         mismatched_aliquot_barcodes
@@ -311,19 +343,24 @@ if __name__ == "__main__":
         "--subjects_type",
         dest="subjects_type",
         required=True,
-        choices=["observational", "clinical"],
+        choices=[fields.STUDY_TYPE_OBSERVATIONAL, fields.STUDY_TYPE_CLINICAL],
         help="Value indicating if the input subject data is from clinical trial subjects or observational study subjects",
     )
-    parser.add_argument("--node_output_path", dest="node_output_path", required=True)
+    parser.add_argument(
+        "--node_output_path",
+        dest="node_output_path",
+        required=True,
+        help="Path to the directory where the TSV case node file is to be saved."
+    )
     parsed_args = parser.parse_args()
 
     console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(parsed_args.logLevel)
+    console_handler.setLevel(parsed_args.log_level)
     console_handler.setFormatter(
         logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
     )
-    logging.basicConfig(level=parsed_args.logLevel, handlers=[console_handler])
-    logger.setLevel(parsed_args.logLevel)
+    logging.basicConfig(level=parsed_args.log_level, handlers=[console_handler])
+    logger.setLevel(parsed_args.log_level)
 
     status = 3
     try:
@@ -331,7 +368,9 @@ if __name__ == "__main__":
     except FileNotFoundError as error:
         logger.critical("Input file or directory not found: %s", error)
     except ValueError as error:
-        logger.critical("Command line argument or parameter had a bad value: %s", error)
+        logger.critical("Command line argument or dataframe had a bad value: %s", error, exc_info=error, stack_info=True)
+    except KeyError as error:
+        logger.critical("Missing dataframe or map key: %s", error, exc_info=error, stack_info=True)
     except Exception:
         logger.critical("Caught an exception", exc_info=True)
     raise SystemExit(status)

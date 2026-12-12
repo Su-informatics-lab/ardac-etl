@@ -2,7 +2,7 @@ import re
 import sys
 from pathlib import Path
 
-import python.ardac.etl.fields as fields
+import fields
 import _constants
 
 def build_output_file_path(

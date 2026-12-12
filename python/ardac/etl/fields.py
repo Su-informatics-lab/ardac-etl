@@ -5,7 +5,6 @@ from pathlib import Path
 import pandas
 
 import _constants
-import python.ardac.etl.fields as fields
 
 
 # Configuration for data fields
@@ -23,7 +22,7 @@ STUDY_IDENTIFIER_CLINICAL = 'R'
 STUDY_IDENTIFIER_OBSERVATIONAL = 'B'
 
 # Useful patterns
-_case_submitter_id_pattern = rf"^(\d+)_({re.escape(fields.STUDY_TYPE_CLINICAL)} | {re.escape(fields.STUDY_TYPE_OBSERVATIONAL)})$"
+_case_submitter_id_pattern = rf"^(\d+)_({re.escape(STUDY_TYPE_CLINICAL)}|{re.escape(STUDY_TYPE_OBSERVATIONAL)})$"
 
 # Maps from the type code embedded in the biospecimen
 # barcode to the ARDaC enumerated specimen_type field
@@ -140,7 +139,7 @@ def extract_subject_id_from_case_submitter_id(
         submitter_id: str
 ) -> str | None:
     subject_id = None
-    match = re.search(fields._case_submitter_id_pattern, submitter_id)
+    match = re.search(_case_submitter_id_pattern, submitter_id)
         
     if match:
         subject_id = match.group(1)
@@ -151,7 +150,7 @@ def extract_study_type_from_case_submitter_id(
         submitter_id: str
 ) -> str | None:
     study_type = None
-    match = re.search(fields._case_submitter_id_pattern, submitter_id)
+    match = re.search(_case_submitter_id_pattern, submitter_id)
         
     if match:
         study_type = match.group(1)
