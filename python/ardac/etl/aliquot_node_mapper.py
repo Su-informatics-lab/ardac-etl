@@ -185,8 +185,8 @@ def generate_aliquot_node(
         }
     )
 
-    print('aliquots')
-    print(aliquots)
+    #print('aliquots')
+    #print(aliquots)
 
     # Get the Aliquot nodes with non-None Follow-up IDs
     new_aliquots = aliquots.loc[aliquots["*follow_ups.submitter_id"].notna()]
@@ -221,8 +221,8 @@ def generate_aliquot_node(
         right_on = "submitter_id",
         how = "inner"
     ).drop(columns=["cases.submitter_id", "submitter_id"])
-    print('new_aliquots_with_study_types')
-    print(new_aliquots_with_study_types.to_string())
+    #print('new_aliquots_with_study_types')
+    #print(new_aliquots_with_study_types.to_string())
     # Check that the study code in *submitter_id is consistent with the
     # study type given by studies.submitter_id.  If the sixth character of
     # *submitter_id is fields.STUDY_IDENTIFIER_OBSERVATIONAL, then the
@@ -268,7 +268,7 @@ def main(command_arguments: argparse.Namespace) -> int:
     new_aliquots, qc_malformed_case_submitter_ids, qc_malformed_barcodes, qc_malformed_follow_up_submitter_ids, qc_aliquots_with_unknown_follow_up_ids, qc_aliquots_with_mismatched_study_types = generate_aliquot_node(
         catalog_path, case_path, follow_up_path, command_arguments.collection_protocol, command_arguments.subjects_type)
     aliquot_output_path = utilities.build_output_file_path(
-        node_output_path, f'aliquot_{command_arguments.subjects_type}', False, command_arguments.subjects_type)
+        node_output_path, f'aliquot_', False, command_arguments.subjects_type)
     qc_malformed_case_submitter_ids_path = utilities.build_output_file_path(
         node_output_path, 'malformed_case_submitter_ids', True, command_arguments.subjects_type)
     qc_malformed_barcodes_path = utilities.build_output_file_path(

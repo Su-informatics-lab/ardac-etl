@@ -31,6 +31,12 @@ def build_output_file_path(
     -------
     The assembled path to the output file
     """
-    file_name = output_file_prefix + "_qc_" if is_qc_file else "" + f"_{subjects_type}_" + _constants.DCC_RELEASE_STRING + _constants.__node_file_extension__
+    file_name = output_file_prefix
+
+    if is_qc_file:
+        file_name += "_qc_"
+
+    
+    file_name += f"_{subjects_type}_" + _constants.DCC_RELEASE_STRING + _constants.__node_file_extension__
     path = Path(output_path, file_name)
     return path
