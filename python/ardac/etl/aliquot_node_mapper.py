@@ -61,7 +61,7 @@ def _generate_specimen_type(
 
 
 def generate_aliquot_node(
-    biospecimen_catalog_path: Path, case_path: Path, follow_up_path: Path,
+    biospecimen_catalog_path: Path, aliquot_path: Path, case_path: Path, follow_up_path: Path,
     collection_protocol: str, cohort: str
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
@@ -76,6 +76,8 @@ def generate_aliquot_node(
     biospecimen_catalog_path : Path
         The path to the biospecimen Excel spreadsheet from the
         biobank
+    aliquot_path : Path
+        The path to the current aliquots in ARDaC
     case_path : Path
         The path to the current cases in the given ARDaC study
     follow_up_path : Path
@@ -111,6 +113,10 @@ def generate_aliquot_node(
     if catalog.empty:
         logger.info("No biospecimens were found in the ")
 
+    logger.info("Reading %s aliquot file: %s", cohort, aliquot_path)
+    aliquots = pd.read_csv(aliquot_path, sep="\t", dtype=str)
+    logger.info("Done reading aliquot file")
+
     logger.info("Reading %s case file: %s", cohort, case_path)
     cases = pd.read_csv(case_path, sep="\t", dtype=str)
     logger.info("Done reading case file")
@@ -118,6 +124,9 @@ def generate_aliquot_node(
     logger.info("Reading %s follow-up file: %s", cohort, follow_up_path)
     follow_ups = pd.read_csv(follow_up_path, sep="\t", dtype=str)
     logger.info("Done reading follow-up file")
+
+    # Remove biospecimens from the catalog which are already in ARDaC
+    catalog = catalog[~catalog[fields.BIOSPECIMEN_CATALOG_BARCODE].isin(aliquots["submitter_id"])]
 
     # Assemble the provided cases as a new dataframe by extracting the subject ID from the
     # case submitter ID, and renaming the submitter ID as case_submitter_id
@@ -147,11 +156,11 @@ def generate_aliquot_node(
 
     # Drop the rows of the subject map where the External Subject is not None
     subject_map = subject_map[subject_map[SUBJECT_ID].notna()]
-    print('subject_map after removing NA subject IDs')
-    print(subject_map)
+    #print('subject_map after removing NA subject IDs')
+    #print(subject_map)
     merged = catalog.merge(subject_map, "inner", SUBJECT_ID)
-    print('Creating merged')
-    print(merged.to_string())
+    #print('Creating merged')
+    #print(merged.to_string())
 
     if merged.empty:
         logger.warning("No active ARDaC case subject IDs matched biospecimens in the catalog file")
@@ -163,7 +172,7 @@ def generate_aliquot_node(
         ),
         axis=1,
     )
-    print(f'Number of non-NA follow_ups.submitter_id in merged: {merged["follow_ups.submitter_id"].notna().sum()}')
+    #print(f'Number of non-NA follow_ups.submitter_id in merged: {merged["follow_ups.submitter_id"].notna().sum()}')
 
     # Get all barcodes in 'merged' that have invalid barcodes, and create a QC dataframe for them
     qc_malformed_barcodes = merged.loc[~merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(lambda barcode: fields.decompose_specimen_barcode(barcode).valid)]
@@ -206,8 +215,8 @@ def generate_aliquot_node(
     new_aliquots = new_aliquots.loc[registered_aliquot_follow_up_ids]
     # Join the Aliquot nodes with their Follow-up nodes, then join with the
     # Case nodes
-    print('new_aliquots')
-    print(new_aliquots.to_string())
+    #print('new_aliquots')
+    #print(new_aliquots.to_string())
     new_aliquots_with_follow_ups = new_aliquots[["*submitter_id", "*follow_ups.submitter_id"]].merge(
         follow_ups[["submitter_id", "cases.submitter_id"]],
         left_on = "*follow_ups.submitter_id",
@@ -252,23 +261,26 @@ def generate_aliquot_node(
 
 def main(command_arguments: argparse.Namespace) -> int:
     catalog_path = Path(command_arguments.biospecimen_catalog_file)
+    aliquot_path = Path(command_arguments.aliquot_file)
     case_path = Path(command_arguments.case_file)
     follow_up_path = Path(command_arguments.follow_up_file)
     node_output_path = Path(command_arguments.node_output_path)
 
+    if not aliquot_path.is_file():
+        raise FileNotFoundError(f"Cannot find ARDaC aliquot file: {aliquot_path}")
     if not catalog_path.is_file():
         raise FileNotFoundError(f"Cannot find biospecimen catalog: {catalog_path}")
     if not case_path.is_file():
-        raise FileNotFoundError(f"Cannot find case TSV file: {case_path}")
+        raise FileNotFoundError(f"Cannot find ARDaC case TSV file: {case_path}")
     if not follow_up_path.is_file():
-        raise FileNotFoundError(f"Cannot find follow-up TSV file: {follow_up_path}")
+        raise FileNotFoundError(f"Cannot find ARDaC follow-up TSV file: {follow_up_path}")
     if not node_output_path.is_dir():
         raise FileNotFoundError(f"Cannot find node output directory: {node_output_path}")
 
     new_aliquots, qc_malformed_case_submitter_ids, qc_malformed_barcodes, qc_malformed_follow_up_submitter_ids, qc_aliquots_with_unknown_follow_up_ids, qc_aliquots_with_mismatched_study_types = generate_aliquot_node(
-        catalog_path, case_path, follow_up_path, command_arguments.collection_protocol, command_arguments.subjects_type)
+        catalog_path, aliquot_path, case_path, follow_up_path, command_arguments.collection_protocol, command_arguments.subjects_type)
     aliquot_output_path = utilities.build_output_file_path(
-        node_output_path, f'aliquot_', False, command_arguments.subjects_type)
+        node_output_path, f'aliquot', False, command_arguments.subjects_type)
     qc_malformed_case_submitter_ids_path = utilities.build_output_file_path(
         node_output_path, 'malformed_case_submitter_ids', True, command_arguments.subjects_type)
     qc_malformed_barcodes_path = utilities.build_output_file_path(
@@ -327,6 +339,12 @@ if __name__ == "__main__":
         required=True,
         help="The collection protocol indicating the project the biospecimens were collected under"
     )
+    parser.add_argument(
+            "--aliquot_file",
+            dest="aliquot_file",
+            required=True,
+            help="Path to the ARDaC aliquot node TSV file",
+        )
     parser.add_argument(
         "--case_file",
         dest="case_file",
