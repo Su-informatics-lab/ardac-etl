@@ -138,6 +138,19 @@ def decompose_specimen_barcode(
 def extract_subject_id_from_case_submitter_id(
         submitter_id: str
 ) -> str | None:
+    """
+    This function extracts the subject ID from an
+    ARDaC Case node submitter ID.
+
+    Parameters
+    ----------
+    submitter_id : str
+        The submitter ID from the ARDaC Case node
+
+    Returns
+    -------
+    The extracted submitter ID
+    """
     subject_id = None
     match = re.search(_case_submitter_id_pattern, submitter_id)
         
@@ -149,6 +162,19 @@ def extract_subject_id_from_case_submitter_id(
 def extract_study_type_from_case_submitter_id(
         submitter_id: str
 ) -> str | None:
+    """
+    This function extracts the study type from an ARDaC
+    Case node submitter ID.
+
+    Parameters
+    ----------
+    submitter_id : str
+        The submitter ID from the ARDaC Case node
+
+    Returns
+    -------
+    The extracted study type
+    """
     study_type = None
     match = re.search(_case_submitter_id_pattern, submitter_id)
         

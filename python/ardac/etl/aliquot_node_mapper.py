@@ -17,30 +17,67 @@ logger = logging.getLogger(__name__)
 
 
 def _generate_follow_up_id(
-    barcode: str, subject_id: str, case_submitter_id: str | None, cohort: str
+    barcode: str, subject_id: str, case_submitter_id: str | None, study_type: str
 ) -> str | None:
+    """
+    This function generates a follow-up ID for an Aliquot to reference.
+    It constructs the follow-up ID from: the external subject ID in the
+    biospecimen barcode; the number of days to the follow-up visit, which
+    is also extracted from the barcode; and the study type (observational
+    or clinical).
+
+    Parameters
+    ----------
+    barcode : str
+        The biospecimen barcode from the biospecimen catalog
+    subject_id : str
+        The ID of the study subject as extracted from the barcode
+    case_submitter_id : str | None
+        The submitter ID's from the ARDaC case nodes which have the same
+        external subject ID as the biospecimen catalog barcodes.  This
+        parameter is used to perform a check to make sure the 'subject_id'
+        parameter is identical to the subject ID in the submitter ID of the
+        cases
+    study_type : str
+        The expected study type of the biospecimens in the catalog and the
+        existing aliquots in ARDaC
+
+    Returns
+    -------
+    The follow-up ID of the follow-up visit, which generated the biospecimen,
+    that the aliquot will reference
+    """
     barcode_decomposition = fields.decompose_specimen_barcode(barcode)
-    
+
+    # Check that the biospecimen barcode is valid
     if not barcode_decomposition.valid:
         return None
-    
+
+    # Check that the case submitter ID is a string.
+    # This is a validation and it should not fail in practice,
+    # because the barcode should have been joined with a
+    # specific case already.
     if not isinstance(case_submitter_id, str):
         return None
 
+    # This is an extension of the previous check, but for when the
+    # case submitter ID is a string.
     match = re.search(fields._case_submitter_id_pattern, case_submitter_id)
     
     if match:
         case_study_type = match.group(2)
     else:
         return None
-    
-    if cohort == fields.STUDY_TYPE_OBSERVATIONAL and case_study_type == fields.STUDY_TYPE_OBSERVATIONAL and barcode_decomposition.study_identifier == fields.STUDY_IDENTIFIER_OBSERVATIONAL:
-        # Strip off the 'W' and return the string containing the total number of study days
+
+    # The target study type, case study type, and barcode study type should all be the same
+    if study_type == fields.STUDY_TYPE_OBSERVATIONAL and case_study_type == fields.STUDY_TYPE_OBSERVATIONAL and barcode_decomposition.study_identifier == fields.STUDY_IDENTIFIER_OBSERVATIONAL:
+        # Observational study follow-ups are indicated in weeks, strip off
+        # the 'W' and return the string containing the total number of study days
         num_days = int(barcode_decomposition.study_day_or_week[1:]) * 7
         days_str = str(num_days)
         return f"{subject_id}_{fields.STUDY_TYPE_OBSERVATIONAL}_{days_str}"
-    elif cohort == fields.STUDY_TYPE_CLINICAL and case_study_type == fields.STUDY_TYPE_CLINICAL and barcode_decomposition.study_identifier == fields.STUDY_IDENTIFIER_CLINICAL:
-        # Convert the number of study days
+    elif study_type == fields.STUDY_TYPE_CLINICAL and case_study_type == fields.STUDY_TYPE_CLINICAL and barcode_decomposition.study_identifier == fields.STUDY_IDENTIFIER_CLINICAL:
+        # Clinical study follow-ups are given in days, get the number of study days
         days_str = str(int(barcode_decomposition.study_day_or_week))
         return f"{subject_id}_{fields.STUDY_TYPE_CLINICAL}_{days_str}"
 
@@ -50,6 +87,23 @@ def _generate_follow_up_id(
 def _generate_specimen_type(
     barcode: str
 ) -> str | None:
+    """
+    This function maps the two-character specimen codes from a
+    biospecimen barcode to the full text of the ARDaC specimen type.
+    None is returned if the mapping fails or if the barcode
+    was invalid.
+
+    Parameters
+    ----------
+    barcode : str
+        The biospecimen barcode from which the specimen
+        type code will be extracted
+
+    Returns
+    -------
+    The full text of the specimen type conforming to the
+    ARDaC specimen type enumerated values
+    """
     specimen_type = None
     barcode_decomposition = fields.decompose_specimen_barcode(barcode)
     
@@ -62,7 +116,7 @@ def _generate_specimen_type(
 
 def generate_aliquot_node(
     biospecimen_catalog_path: Path, aliquot_path: Path, case_path: Path, follow_up_path: Path,
-    collection_protocol: str, cohort: str
+    collection_protocol: str, study_type: str
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Generate an aliquot node file and quality control files given
@@ -87,8 +141,8 @@ def generate_aliquot_node(
         The collection protocol under which the relevant biospecimens
         were collected.  Only biospecimens collected under this
         protocol will be considered.
-    cohort : str
-        The string indicating the cohort for the provided cases
+    study_type : str
+        The string indicating the study type for the provided cases
 
     Returns
     -------
@@ -113,15 +167,15 @@ def generate_aliquot_node(
     if catalog.empty:
         logger.info("No biospecimens were found in the ")
 
-    logger.info("Reading %s aliquot file: %s", cohort, aliquot_path)
+    logger.info("Reading %s aliquot file: %s", study_type, aliquot_path)
     aliquots = pd.read_csv(aliquot_path, sep="\t", dtype=str)
     logger.info("Done reading aliquot file")
 
-    logger.info("Reading %s case file: %s", cohort, case_path)
+    logger.info("Reading %s case file: %s", study_type, case_path)
     cases = pd.read_csv(case_path, sep="\t", dtype=str)
     logger.info("Done reading case file")
 
-    logger.info("Reading %s follow-up file: %s", cohort, follow_up_path)
+    logger.info("Reading %s follow-up file: %s", study_type, follow_up_path)
     follow_ups = pd.read_csv(follow_up_path, sep="\t", dtype=str)
     logger.info("Done reading follow-up file")
 
@@ -168,14 +222,17 @@ def generate_aliquot_node(
 
     merged["follow_ups.submitter_id"] = merged.apply(
         lambda row: _generate_follow_up_id(
-            row[fields.BIOSPECIMEN_CATALOG_BARCODE], row[SUBJECT_ID], row["case_submitter_id"], cohort
+            row[fields.BIOSPECIMEN_CATALOG_BARCODE], row[SUBJECT_ID], row["case_submitter_id"], study_type
         ),
         axis=1,
     )
     #print(f'Number of non-NA follow_ups.submitter_id in merged: {merged["follow_ups.submitter_id"].notna().sum()}')
 
     # Get all barcodes in 'merged' that have invalid barcodes, and create a QC dataframe for them
-    qc_malformed_barcodes = merged.loc[~merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(lambda barcode: fields.decompose_specimen_barcode(barcode).valid)]
+    qc_malformed_barcodes = merged.loc[~merged[fields.BIOSPECIMEN_CATALOG_BARCODE].apply(
+            lambda barcode: fields.decompose_specimen_barcode(barcode).valid
+        )
+    ]
     qc_malformed_follow_up_submitter_ids = merged.loc[merged["follow_ups.submitter_id"].isna()]
 
     aliquots = pd.DataFrame(
@@ -207,7 +264,7 @@ def generate_aliquot_node(
     aliquot_follow_up_ids = new_aliquots["*follow_ups.submitter_id"]
     # Get the Aliquot follow-up IDs that match existing Follow-up nodes
     registered_aliquot_follow_up_ids = aliquot_follow_up_ids.isin(follow_ups["submitter_id"])
-    print(f'registered_aliquot_follow_up_ids size: {registered_aliquot_follow_up_ids.size}')
+    #logger.info('registered_aliquot_follow_up_ids size: %s', registered_aliquot_follow_up_ids.size)
     # Get the Aliquot nodes with Follow-up IDs that do not match any known Follow-up in ARDaC
     qc_aliquots_with_unknown_follow_up_ids = new_aliquots.loc[
         ~registered_aliquot_follow_up_ids]
@@ -246,14 +303,14 @@ def generate_aliquot_node(
         "*submitter_id"
     ]
 
-    mismatched_aliquot_barcodes = new_aliquots["*submitter_id"].isin(barcodes_with_mismatched_study_types)
+    aliquots_with_mismatched_study_types = new_aliquots["*submitter_id"].isin(barcodes_with_mismatched_study_types)
 
     qc_aliquots_with_mismatched_study_types = new_aliquots.loc[
-        mismatched_aliquot_barcodes
+        aliquots_with_mismatched_study_types
     ]
 
     new_aliquots = new_aliquots.loc[
-        ~mismatched_aliquot_barcodes
+        ~aliquots_with_mismatched_study_types
     ]
 
     return new_aliquots, qc_malformed_case_submitter_ids, qc_malformed_barcodes, qc_malformed_follow_up_submitter_ids, qc_aliquots_with_unknown_follow_up_ids, qc_aliquots_with_mismatched_study_types
